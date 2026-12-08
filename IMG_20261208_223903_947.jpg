@@ -1,0 +1,80 @@
+export function taka(n: number | string | null | undefined): string {
+  const v = Number(n ?? 0);
+  return `৳${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function dhakaDay(d: Date = new Date()): string {
+  return d.toLocaleDateString("en-CA", { timeZone: "Asia/Dhaka" });
+}
+
+export function fmtDate(d: Date | string | null | undefined): string {
+  if (!d) return "-";
+  return new Date(d).toLocaleString("en-GB", {
+    timeZone: "Asia/Dhaka",
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function fmtShortDate(d: Date | string | null | undefined): string {
+  if (!d) return "-";
+  return new Date(d).toLocaleDateString("en-GB", {
+    timeZone: "Asia/Dhaka",
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+  });
+}
+
+export const SELL_TYPES = {
+  facebook: {
+    title: "Facebook ID Sell",
+    bn: "ফেসবুক আইডি বিক্রি",
+    short: "ফেসবুক সেল",
+    idLabel: "Facebook ID / Profile Link / UID",
+    priceKey: "price_facebook",
+  },
+  gmail: {
+    title: "Gmail ID Sell",
+    bn: "জিমেইল আইডি বিক্রি",
+    short: "জিমেইল সেল",
+    idLabel: "Gmail Address",
+    priceKey: "price_gmail",
+  },
+  instagram: {
+    title: "Instagram ID Sell",
+    bn: "ইনস্টাগ্রাম আইডি বিক্রি",
+    short: "ইনস্টা সেল",
+    idLabel: "Instagram Username",
+    priceKey: "price_instagram",
+  },
+  coins: {
+    title: "Coins Sell",
+    bn: "কয়েন বিক্রি করুন",
+    short: "কয়েন সেল",
+    idLabel: "",
+    priceKey: "",
+  },
+} as const;
+
+export type SellType = keyof typeof SELL_TYPES;
+
+export const TX_LABELS: Record<string, string> = {
+  deposit: "ডিপোজিট",
+  withdraw: "উইথড্র",
+  sell: "সেল ইনকাম",
+  job: "জব ইনকাম",
+  referral: "রেফার বোনাস",
+  bonus: "বোনাস",
+  membership: "মেম্বারশিপ",
+};
+
+export const STATUS_LABELS: Record<string, string> = {
+  success: "সফল",
+  approved: "অনুমোদিত",
+  pending: "পেন্ডিং",
+  rejected: "বাতিল",
+};

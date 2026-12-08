@@ -1,0 +1,106 @@
+"use server";
+
+import { randomBytes } from "node:crypto";
+import { redirect } from "next/navigation";
+import { eq } from "drizzle-orm";
+import { db } from "@/db";
+import { users } from "@/db/schema";
+import { createSession, destroySession, requireUser } from "@/lib/auth";
+import { hashPassword, verifyPassword } from "@/lib/password";
+import { ensureSeed } from "@/lib/settings";
+import type { ActionResult } from "@/lib/types";
+import { revalidatePath } from "next/cache";
+
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function genCode() {
+  const bytes = randomBytes(6);
+  return Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join("");
+}
+
+export async function register(_prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  await ensureSeed();
+  const name = String(fd.get("name") ?? "").trim();
+  const phone = String(fd.get("phone") ?? "").trim();
+  const password = String(fd.get("password") ?? "");
+  const confirm = String(fd.get("confirm") ?? "");
+  const ref = String(fd.get("ref") ?? "").trim().toUpperCase();
+
+  if (name.length < 2) return { ok: false, message: "সঠিক নাম লিখুন" };
+  if (!/^01[3-9]\d{8}$/.test(phone)) return { ok: false, message: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (01XXXXXXXXX)" };
+  if (password.length < 6) return { ok: false, message: "পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে" };
+  if (password !== confirm) return { ok: false, message: "পাসওয়ার্ড দুটি মিলছে না" };
+
+  const [exists] = await db.select({ id: users.id }).from(users).where(eq(users.phone, phone)).limit(1);
+  if (exists) return { ok: false, message: "এই নম্বর দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে" };
+
+  let referredBy: number | null = null;
+  if (ref) {
+    const [r] = await db.select({ id: users.id }).from(users).where(eq(users.referralCode, ref)).limit(1);
+    if (!r) return { ok: false, message: "রেফার কোডটি সঠিক নয়" };
+    referredBy = r.id;
+  }
+
+  let created: { id: number } | undefined;
+  for (let i = 0; i < 5 && !created; i++) {
+    try {
+      [created] = await db
+        .insert(users)
+        .values({ name, phone, passwordHash: hashPassword(password), referralCode: genCode(), referredBy })
+        .returning({ id: users.id });
+    } catch {
+      // retry with a new referral code
+    }
+  }
+  if (!created) return { ok: false, message: "অ্যাকাউন্ট তৈরি করা যায়নি, আবার চেষ্টা করুন" };
+
+  await createSession(created.id);
+  redirect("/dashboard");
+}
+
+export async function login(_prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  await ensureSeed();
+  const phone = String(fd.get("phone") ?? "").trim();
+  const password = String(fd.get("password") ?? "");
+  const [user] = await db.select().from(users).where(eq(users.phone, phone)).limit(1);
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    return { ok: false, message: "নম্বর বা পাসওয়ার্ড ভুল" };
+  }
+  if (user.status === "blocked") return { ok: false, message: "আপনার অ্যাকাউন্ট ব্লক করা হয়েছে। সাপোর্টে যোগাযোগ করুন।" };
+  await createSession(user.id);
+  redirect("/dashboard");
+}
+
+export async function logout() {
+  await destroySession();
+  redirect("/login");
+}
+
+export async function updateProfile(_prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  const user = await requireUser();
+  const name = String(fd.get("name") ?? "").trim();
+  const avatar = String(fd.get("avatar") ?? "").trim();
+  if (name.length < 2) return { ok: false, message: "সঠিক নাম লিখুন" };
+  await db
+    .update(users)
+    .set({ name, avatar: avatar || user.avatar })
+    .where(eq(users.id, user.id));
+  revalidatePath("/", "layout");
+  return { ok: true, message: "প্রোফাইল আপডেট হয়েছে ✅" };
+}
+
+export async function changePassword(_prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  const user = await requireUser();
+  const current = String(fd.get("current") ?? "");
+  const next = String(fd.get("next") ?? "");
+  if (!verifyPassword(current, user.passwordHash)) return { ok: false, message: "বর্তমান পাসওয়ার্ড ভুল" };
+  if (next.length < 6) return { ok: false, message: "নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে" };
+  await db.update(users).set({ passwordHash: hashPassword(next) }).where(eq(users.id, user.id));
+  return { ok: true, message: "পাসওয়ার্ড পরিবর্তন হয়েছে ✅" };
+}
+
+export async function markNotificationsSeen() {
+  const user = await requireUser();
+  await db.update(users).set({ notifSeenAt: new Date() }).where(eq(users.id, user.id));
+  revalidatePath("/", "layout");
+}

@@ -1,0 +1,144 @@
+import {
+  boolean,
+  integer,
+  numeric,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+
+const money = (name: string) =>
+  numeric(name, { precision: 14, scale: 2, mode: "number" }).notNull().default(0);
+
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  phone: text("phone").notNull().unique(),
+  name: text("name").notNull(),
+  passwordHash: text("password_hash").notNull(),
+  avatar: text("avatar").notNull().default("👨‍💼"),
+  balance: money("balance"),
+  status: text("status").notNull().default("active"), // active | blocked
+  isAdmin: boolean("is_admin").notNull().default(false),
+  referralCode: text("referral_code").notNull().unique(),
+  referredBy: integer("referred_by"),
+  referralPaid: boolean("referral_paid").notNull().default(false),
+  planId: integer("plan_id"),
+  planExpiresAt: timestamp("plan_expires_at"),
+  notifSeenAt: timestamp("notif_seen_at").notNull().defaultNow(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const sessions = pgTable("sessions", {
+  token: text("token").primaryKey(),
+  userId: integer("user_id").notNull(),
+  expiresAt: timestamp("expires_at").notNull(),
+});
+
+export const settings = pgTable("settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull().default(""),
+});
+
+export const plans = pgTable("plans", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  price: money("price"),
+  durationDays: integer("duration_days").notNull().default(30),
+  dailyLimit: integer("daily_limit").notNull().default(10),
+  taskRate: money("task_rate"),
+  perks: text("perks").notNull().default("Premium Support"),
+  active: boolean("active").notNull().default(true),
+  sort: integer("sort").notNull().default(0),
+});
+
+export const coins = pgTable("coins", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  address: text("address").notNull(),
+  rate: money("rate"), // ৳ per 1 coin
+  active: boolean("active").notNull().default(true),
+});
+
+export const jobs = pgTable("jobs", {
+  id: serial("id").primaryKey(),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  url: text("url").notNull().default(""),
+  kind: text("kind").notNull().default("visiting"), // premium | visiting
+  seconds: integer("seconds").notNull().default(15),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const jobLogs = pgTable(
+  "job_logs",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id").notNull(),
+    jobId: integer("job_id").notNull(),
+    day: text("day").notNull(),
+    status: text("status").notNull().default("started"), // started | done
+    reward: money("reward"),
+    startedAt: timestamp("started_at").notNull().defaultNow(),
+    doneAt: timestamp("done_at"),
+  },
+  (t) => [uniqueIndex("job_logs_unique").on(t.userId, t.jobId, t.day)],
+);
+
+export const submissions = pgTable("submissions", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  type: text("type").notNull(), // facebook | gmail | instagram | coin
+  coinId: integer("coin_id"),
+  quantity: money("quantity"),
+  details: text("details").notNull().default(""),
+  amount: money("amount"),
+  status: text("status").notNull().default("pending"), // pending | approved | rejected
+  adminNote: text("admin_note").notNull().default(""),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  reviewedAt: timestamp("reviewed_at"),
+});
+
+export const transactions = pgTable("transactions", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  type: text("type").notNull(), // deposit | withdraw | sell | job | referral | bonus | membership
+  amount: money("amount"), // signed
+  status: text("status").notNull().default("success"), // success | pending | rejected
+  note: text("note").notNull().default(""),
+  refId: integer("ref_id"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const deposits = pgTable("deposits", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  method: text("method").notNull(),
+  senderNumber: text("sender_number").notNull(),
+  trxId: text("trx_id").notNull(),
+  amount: money("amount"),
+  status: text("status").notNull().default("pending"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const withdrawals = pgTable("withdrawals", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  method: text("method").notNull(),
+  number: text("number").notNull(),
+  amount: money("amount"),
+  fee: money("fee"),
+  status: text("status").notNull().default("pending"),
+  note: text("note").notNull().default(""),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const notifications = pgTable("notifications", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id"), // null = broadcast
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});

@@ -1,0 +1,76 @@
+import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { db } from "@/db";
+import { notifications, plans, transactions, users } from "@/db/schema";
+import type { User } from "@/lib/auth";
+
+export type Plan = typeof plans.$inferSelect;
+
+export async function getActivePlan(user: User): Promise<Plan | null> {
+  if (!user.planId || !user.planExpiresAt || user.planExpiresAt.getTime() < Date.now()) return null;
+  const [plan] = await db.select().from(plans).where(eq(plans.id, user.planId)).limit(1);
+  return plan ?? null;
+}
+
+export async function getIncomeStats(userId: number) {
+  const rows = await db
+    .select({
+      type: transactions.type,
+      status: transactions.status,
+      total: sql<number>`coalesce(sum(${transactions.amount}),0)::float`,
+    })
+    .from(transactions)
+    .where(eq(transactions.userId, userId))
+    .groupBy(transactions.type, transactions.status);
+
+  const sum = (type: string, status = "success") =>
+    rows.filter((r) => r.type === type && r.status === status).reduce((a, r) => a + Number(r.total), 0);
+
+  const sell = sum("sell");
+  const job = sum("job");
+  const referral = sum("referral");
+  const bonus = sum("bonus");
+  return {
+    totalIncome: sell + job + referral + bonus,
+    totalWithdraw: Math.abs(sum("withdraw")),
+    salary: job,
+    referral,
+    sell,
+    bonus,
+  };
+}
+
+export async function getLeaderboard(limit = 50) {
+  const earned = sql<number>`coalesce(sum(${transactions.amount}),0)::float`;
+  return db
+    .select({ id: users.id, name: users.name, avatar: users.avatar, earned })
+    .from(users)
+    .leftJoin(
+      transactions,
+      and(
+        eq(transactions.userId, users.id),
+        inArray(transactions.type, ["sell", "job", "referral", "bonus"]),
+        eq(transactions.status, "success"),
+      ),
+    )
+    .where(eq(users.isAdmin, false))
+    .groupBy(users.id)
+    .orderBy(desc(earned))
+    .limit(limit);
+}
+
+export async function unreadCount(user: User): Promise<number> {
+  const [r] = await db
+    .select({ c: sql<number>`count(*)::int` })
+    .from(notifications)
+    .where(
+      and(
+        or(isNull(notifications.userId), eq(notifications.userId, user.id)),
+        gt(notifications.createdAt, user.notifSeenAt),
+      ),
+    );
+  return r?.c ?? 0;
+}
+
+export function maskName(name: string) {
+  return name.length <= 3 ? name : name.slice(0, 3) + "***";
+}

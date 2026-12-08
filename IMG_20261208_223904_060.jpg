@@ -1,0 +1,102 @@
+import { eq, sql } from "drizzle-orm";
+import { db } from "@/db";
+import { coins, jobs, plans, settings, users } from "@/db/schema";
+import { hashPassword } from "@/lib/password";
+
+export const DEFAULT_SETTINGS = {
+  site_name: "EARNING BD SHOP",
+  announcement: "আসসালামু আলাইকুম! আমাদের অফিসিয়াল চ্যানেলে যোগ দিন এবং সর্বশেষ আপডেট পান।",
+  launch_date: "",
+  telegram_official: "https://t.me/YOUR_OFFICIAL_CHANNEL",
+  telegram_developer: "https://t.me/YOUR_DEVELOPER_CHANNEL",
+  telegram_support: "https://t.me/YOUR_SUPPORT_USERNAME",
+  price_facebook: "10",
+  price_gmail: "5",
+  price_instagram: "8",
+  referral_bonus: "10",
+  min_withdraw: "100",
+  withdraw_fee_percent: "0",
+  min_deposit: "50",
+  free_daily_limit: "3",
+  free_task_rate: "1",
+  bkash_number: "01XXXXXXXXX",
+  nagad_number: "01XXXXXXXXX",
+  rocket_number: "01XXXXXXXXX",
+  popup_enabled: "1",
+} as const;
+
+export type SettingKey = keyof typeof DEFAULT_SETTINGS;
+export type Settings = Record<SettingKey, string>;
+
+let seedPromise: Promise<void> | null = null;
+
+async function runSeed() {
+  const entries = Object.entries(DEFAULT_SETTINGS).map(([key, value]) => ({
+    key,
+    value: key === "launch_date" ? new Date().toISOString() : value,
+  }));
+  await db.insert(settings).values(entries).onConflictDoNothing();
+
+  const [{ count: planCount }] = await db.select({ count: sql<number>`count(*)::int` }).from(plans);
+  if (planCount === 0) {
+    await db.insert(plans).values([
+      { name: "Vip 1", price: 100, durationDays: 30, dailyLimit: 10, taskRate: 5, perks: "Premium Support", sort: 1 },
+      { name: "Vip 2", price: 300, durationDays: 30, dailyLimit: 20, taskRate: 8, perks: "Premium Support\nFast Withdraw", sort: 2 },
+      { name: "Vip 3", price: 600, durationDays: 30, dailyLimit: 40, taskRate: 10, perks: "Premium Support\nFast Withdraw\nExtra Bonus Jobs", sort: 3 },
+    ]);
+  }
+
+  const [{ count: coinCount }] = await db.select({ count: sql<number>`count(*)::int` }).from(coins);
+  if (coinCount === 0) {
+    await db.insert(coins).values(
+      ["NIVA COIN", "TOP COIN", "RIVA COIN", "NS COIN"].map((name) => ({
+        name,
+        address: "sha13161",
+        rate: 1,
+      })),
+    );
+  }
+
+  const [{ count: jobCount }] = await db.select({ count: sql<number>`count(*)::int` }).from(jobs);
+  if (jobCount === 0) {
+    await db.insert(jobs).values([
+      { title: "Website Visit Task #1", description: "লিংকে গিয়ে ১৫ সেকেন্ড অপেক্ষা করুন", url: "https://example.com", kind: "visiting", seconds: 15 },
+      { title: "Website Visit Task #2", description: "লিংকে গিয়ে ১৫ সেকেন্ড অপেক্ষা করুন", url: "https://example.org", kind: "visiting", seconds: 15 },
+      { title: "Premium Task #1", description: "শুধুমাত্র VIP মেম্বারদের জন্য", url: "https://example.com", kind: "premium", seconds: 20 },
+      { title: "Premium Task #2", description: "শুধুমাত্র VIP মেম্বারদের জন্য", url: "https://example.org", kind: "premium", seconds: 20 },
+    ]);
+  }
+
+  const [admin] = await db.select({ id: users.id }).from(users).where(eq(users.isAdmin, true)).limit(1);
+  if (!admin) {
+    await db
+      .insert(users)
+      .values({
+        phone: "admin",
+        name: "Admin",
+        passwordHash: hashPassword(process.env.ADMIN_PASSWORD || "admin123"),
+        isAdmin: true,
+        referralCode: "ADMIN1",
+        avatar: "🛡️",
+      })
+      .onConflictDoNothing();
+  }
+}
+
+export function ensureSeed(): Promise<void> {
+  if (!seedPromise) {
+    seedPromise = runSeed().catch((e) => {
+      seedPromise = null;
+      throw e;
+    });
+  }
+  return seedPromise;
+}
+
+export async function getSettings(): Promise<Settings> {
+  await ensureSeed();
+  const rows = await db.select().from(settings);
+  const out: Record<string, string> = { ...DEFAULT_SETTINGS };
+  for (const r of rows) out[r.key] = r.value;
+  return out as Settings;
+}

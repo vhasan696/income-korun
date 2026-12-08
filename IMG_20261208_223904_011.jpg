@@ -1,0 +1,265 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { and, eq, sql } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  coins,
+  deposits,
+  jobLogs,
+  jobs,
+  plans,
+  submissions,
+  transactions,
+  users,
+  withdrawals,
+} from "@/db/schema";
+import { requireUser } from "@/lib/auth";
+import { getActivePlan } from "@/lib/data";
+import { SELL_TYPES, dhakaDay } from "@/lib/format";
+import { getSettings } from "@/lib/settings";
+import type { ActionResult } from "@/lib/types";
+
+/* ---------------- Membership ---------------- */
+
+export async function buyPlan(planId: number, _prev: ActionResult, _fd: FormData): Promise<ActionResult> {
+  const me = await requireUser();
+  const settings = await getSettings();
+  try {
+    const msg = await db.transaction(async (tx) => {
+      const [user] = await tx.select().from(users).where(eq(users.id, me.id)).for("update");
+      const [plan] = await tx.select().from(plans).where(eq(plans.id, planId)).limit(1);
+      if (!plan || !plan.active) throw new Error("প্ল্যানটি পাওয়া যায়নি");
+      if (user.balance < plan.price) throw new Error("ব্যালেন্স যথেষ্ট নয়। আগে ডিপোজিট করুন।");
+
+      const now = Date.now();
+      const stillActive = user.planId === plan.id && user.planExpiresAt && user.planExpiresAt.getTime() > now;
+      const base = stillActive ? user.planExpiresAt!.getTime() : now;
+      const expires = new Date(base + plan.durationDays * 86400000);
+
+      await tx
+        .update(users)
+        .set({ balance: sql`${users.balance} - ${plan.price}`, planId: plan.id, planExpiresAt: expires })
+        .where(eq(users.id, user.id));
+      await tx.insert(transactions).values({
+        userId: user.id,
+        type: "membership",
+        amount: -plan.price,
+        note: `${plan.name} কেনা হয়েছে (${plan.durationDays} দিন)`,
+      });
+
+      if (user.referredBy && !user.referralPaid) {
+        const bonus = Number(settings.referral_bonus) || 0;
+        await tx.update(users).set({ referralPaid: true }).where(eq(users.id, user.id));
+        if (bonus > 0) {
+          await tx
+            .update(users)
+            .set({ balance: sql`${users.balance} + ${bonus}` })
+            .where(eq(users.id, user.referredBy));
+          await tx.insert(transactions).values({
+            userId: user.referredBy,
+            type: "referral",
+            amount: bonus,
+            note: `রেফার বোনাস - ${user.name}`,
+          });
+        }
+      }
+      return `${plan.name} সফলভাবে চালু হয়েছে 🎉`;
+    });
+    revalidatePath("/", "layout");
+    return { ok: true, message: msg };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "কিছু ভুল হয়েছে" };
+  }
+}
+
+/* ---------------- Jobs ---------------- */
+
+async function jobContext(userId: number) {
+  const me = await requireUser();
+  const settings = await getSettings();
+  const plan = await getActivePlan(me);
+  const limit = plan ? plan.dailyLimit : Number(settings.free_daily_limit) || 0;
+  const rate = plan ? plan.taskRate : Number(settings.free_task_rate) || 0;
+  const day = dhakaDay();
+  const [{ done }] = await db
+    .select({ done: sql<number>`count(*)::int` })
+    .from(jobLogs)
+    .where(and(eq(jobLogs.userId, userId), eq(jobLogs.day, day), eq(jobLogs.status, "done")));
+  return { me, plan, limit, rate, day, done };
+}
+
+export async function startJob(jobId: number): Promise<ActionResult> {
+  const me = await requireUser();
+  const ctx = await jobContext(me.id);
+  const [job] = await db.select().from(jobs).where(eq(jobs.id, jobId)).limit(1);
+  if (!job || !job.active) return { ok: false, message: "জবটি পাওয়া যায়নি" };
+  if (job.kind === "premium" && !ctx.plan) return { ok: false, message: "প্রিমিয়াম জবের জন্য VIP প্ল্যান কিনতে হবে" };
+  if (ctx.done >= ctx.limit) return { ok: false, message: "আজকের ডেইলি লিমিট শেষ। VIP প্ল্যানে লিমিট বাড়ান।" };
+
+  const [existing] = await db
+    .select()
+    .from(jobLogs)
+    .where(and(eq(jobLogs.userId, me.id), eq(jobLogs.jobId, jobId), eq(jobLogs.day, ctx.day)))
+    .limit(1);
+  if (existing?.status === "done") return { ok: false, message: "এই কাজটি আজ আপনি আগেই সম্পন্ন করেছেন" };
+  if (!existing) {
+    await db.insert(jobLogs).values({ userId: me.id, jobId, day: ctx.day }).onConflictDoNothing();
+  }
+  revalidatePath("/jobs");
+  return { ok: true, message: "কাজ শুরু হয়েছে" };
+}
+
+export async function claimJob(jobId: number): Promise<ActionResult> {
+  const me = await requireUser();
+  const ctx = await jobContext(me.id);
+  const [job] = await db.select().from(jobs).where(eq(jobs.id, jobId)).limit(1);
+  if (!job) return { ok: false, message: "জবটি পাওয়া যায়নি" };
+  if (job.kind === "premium" && !ctx.plan) return { ok: false, message: "VIP প্ল্যান প্রয়োজন" };
+  if (ctx.done >= ctx.limit) return { ok: false, message: "আজকের ডেইলি লিমিট শেষ" };
+
+  const [log] = await db
+    .select()
+    .from(jobLogs)
+    .where(and(eq(jobLogs.userId, me.id), eq(jobLogs.jobId, jobId), eq(jobLogs.day, ctx.day)))
+    .limit(1);
+  if (!log || log.status !== "started") return { ok: false, message: "আগে কাজ শুরু করুন" };
+  if (Date.now() - log.startedAt.getTime() < job.seconds * 1000 - 1500) {
+    return { ok: false, message: "নির্ধারিত সময় পূর্ণ হয়নি, একটু অপেক্ষা করুন" };
+  }
+
+  await db.transaction(async (tx) => {
+    const res = await tx
+      .update(jobLogs)
+      .set({ status: "done", reward: ctx.rate, doneAt: new Date() })
+      .where(and(eq(jobLogs.id, log.id), eq(jobLogs.status, "started")))
+      .returning({ id: jobLogs.id });
+    if (res.length === 0) return;
+    await tx
+      .update(users)
+      .set({ balance: sql`${users.balance} + ${ctx.rate}` })
+      .where(eq(users.id, me.id));
+    await tx.insert(transactions).values({ userId: me.id, type: "job", amount: ctx.rate, note: job.title });
+  });
+  revalidatePath("/", "layout");
+  return { ok: true, message: `অভিনন্দন! ৳${ctx.rate.toFixed(2)} আপনার ব্যালেন্সে যোগ হয়েছে 🎉` };
+}
+
+/* ---------------- Sell ---------------- */
+
+export async function submitSale(type: string, _prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  const me = await requireUser();
+  const settings = await getSettings();
+  if (!(type in SELL_TYPES)) return { ok: false, message: "ভুল অনুরোধ" };
+
+  if (type === "coins") {
+    const coinId = Number(fd.get("coinId"));
+    const quantity = Number(fd.get("quantity"));
+    const proof = String(fd.get("proof") ?? "").trim();
+    const [coin] = await db.select().from(coins).where(eq(coins.id, coinId)).limit(1);
+    if (!coin || !coin.active) return { ok: false, message: "কয়েন সিলেক্ট করুন" };
+    if (!(quantity > 0)) return { ok: false, message: "কয়েনের পরিমাণ লিখুন" };
+    if (!proof) return { ok: false, message: "ট্রান্সফার আইডি / প্রুফ লিখুন" };
+    await db.insert(submissions).values({
+      userId: me.id,
+      type: "coin",
+      coinId,
+      quantity,
+      details: JSON.stringify({ coin: coin.name, proof }),
+      amount: Math.round(quantity * coin.rate * 100) / 100,
+    });
+  } else {
+    const t = SELL_TYPES[type as keyof typeof SELL_TYPES];
+    const accountId = String(fd.get("accountId") ?? "").trim();
+    const password = String(fd.get("password") ?? "").trim();
+    const extra = String(fd.get("extra") ?? "").trim();
+    if (!accountId || !password) return { ok: false, message: "আইডি ও পাসওয়ার্ড দুটোই দিন" };
+    await db.insert(submissions).values({
+      userId: me.id,
+      type,
+      quantity: 1,
+      details: JSON.stringify({ accountId, password, extra }),
+      amount: Number(settings[t.priceKey as keyof typeof settings]) || 0,
+    });
+  }
+  revalidatePath("/sell/" + type);
+  return { ok: true, message: "আপনার রিকোয়েস্ট জমা হয়েছে। অ্যাডমিন যাচাই করে ব্যালেন্সে টাকা যোগ করবেন ✅" };
+}
+
+/* ---------------- Finance ---------------- */
+
+const METHODS = ["bKash", "Nagad", "Rocket"];
+
+export async function requestDeposit(_prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  const me = await requireUser();
+  const settings = await getSettings();
+  const method = String(fd.get("method") ?? "");
+  const sender = String(fd.get("sender") ?? "").trim();
+  const trxId = String(fd.get("trxId") ?? "").trim().toUpperCase();
+  const amount = Number(fd.get("amount"));
+  const min = Number(settings.min_deposit) || 0;
+
+  if (!METHODS.includes(method)) return { ok: false, message: "পেমেন্ট মেথড সিলেক্ট করুন" };
+  if (!/^01[3-9]\d{8}$/.test(sender)) return { ok: false, message: "যে নম্বর থেকে টাকা পাঠিয়েছেন সেটি সঠিকভাবে দিন" };
+  if (trxId.length < 6) return { ok: false, message: "সঠিক Transaction ID দিন" };
+  if (!(amount >= min)) return { ok: false, message: `সর্বনিম্ন ডিপোজিট ৳${min}` };
+
+  const [dup] = await db.select({ id: deposits.id }).from(deposits).where(eq(deposits.trxId, trxId)).limit(1);
+  if (dup) return { ok: false, message: "এই Transaction ID আগেই ব্যবহার করা হয়েছে" };
+
+  await db.transaction(async (tx) => {
+    const [d] = await tx
+      .insert(deposits)
+      .values({ userId: me.id, method, senderNumber: sender, trxId, amount })
+      .returning({ id: deposits.id });
+    await tx.insert(transactions).values({
+      userId: me.id,
+      type: "deposit",
+      amount,
+      status: "pending",
+      note: `${method} - ${trxId}`,
+      refId: d.id,
+    });
+  });
+  revalidatePath("/history");
+  return { ok: true, message: "ডিপোজিট রিকোয়েস্ট জমা হয়েছে। যাচাই শেষে ব্যালেন্সে যোগ হবে ✅" };
+}
+
+export async function requestWithdraw(_prev: ActionResult, fd: FormData): Promise<ActionResult> {
+  const me = await requireUser();
+  const settings = await getSettings();
+  const method = String(fd.get("method") ?? "");
+  const number = String(fd.get("number") ?? "").trim();
+  const amount = Number(fd.get("amount"));
+  const min = Number(settings.min_withdraw) || 0;
+  const feePct = Number(settings.withdraw_fee_percent) || 0;
+
+  if (!METHODS.includes(method)) return { ok: false, message: "পেমেন্ট মেথড সিলেক্ট করুন" };
+  if (!/^01[3-9]\d{8}$/.test(number)) return { ok: false, message: "সঠিক মোবাইল নম্বর দিন" };
+  if (!(amount >= min)) return { ok: false, message: `সর্বনিম্ন উইথড্র ৳${min}` };
+  const fee = Math.round(amount * feePct) / 100;
+
+  try {
+    await db.transaction(async (tx) => {
+      const [user] = await tx.select().from(users).where(eq(users.id, me.id)).for("update");
+      if (user.balance < amount) throw new Error("আপনার ব্যালেন্স যথেষ্ট নয়");
+      await tx.update(users).set({ balance: sql`${users.balance} - ${amount}` }).where(eq(users.id, me.id));
+      const [w] = await tx
+        .insert(withdrawals)
+        .values({ userId: me.id, method, number, amount, fee })
+        .returning({ id: withdrawals.id });
+      await tx.insert(transactions).values({
+        userId: me.id,
+        type: "withdraw",
+        amount: -amount,
+        status: "pending",
+        note: `${method} - ${number}`,
+        refId: w.id,
+      });
+    });
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "কিছু ভুল হয়েছে" };
+  }
+  revalidatePath("/", "layout");
+  return { ok: true, message: "উইথড্র রিকোয়েস্ট জমা হয়েছে। শীঘ্রই পেমেন্ট পাবেন ✅" };
+}

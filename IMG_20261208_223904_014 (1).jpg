@@ -1,0 +1,261 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { and, eq, sql } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  coins,
+  deposits,
+  jobs,
+  notifications,
+  plans,
+  settings,
+  submissions,
+  transactions,
+  users,
+  withdrawals,
+} from "@/db/schema";
+import { requireAdmin } from "@/lib/auth";
+import { hashPassword } from "@/lib/password";
+import { DEFAULT_SETTINGS } from "@/lib/settings";
+
+const num = (fd: FormData, k: string, d = 0) => {
+  const v = Number(fd.get(k));
+  return Number.isFinite(v) ? v : d;
+};
+const str = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
+const done = () => {
+  revalidatePath("/", "layout");
+};
+
+/* ---- submissions ---- */
+export async function reviewSubmission(fd: FormData) {
+  await requireAdmin();
+  const id = num(fd, "id");
+  const decision = str(fd, "decision");
+  const note = str(fd, "note");
+  const amount = num(fd, "amount");
+  await db.transaction(async (tx) => {
+    const [s] = await tx.select().from(submissions).where(eq(submissions.id, id)).for("update");
+    if (!s || s.status !== "pending") return;
+    if (decision === "approve") {
+      await tx
+        .update(submissions)
+        .set({ status: "approved", amount, adminNote: note, reviewedAt: new Date() })
+        .where(eq(submissions.id, id));
+      if (amount > 0) {
+        await tx.update(users).set({ balance: sql`${users.balance} + ${amount}` }).where(eq(users.id, s.userId));
+        await tx.insert(transactions).values({
+          userId: s.userId,
+          type: "sell",
+          amount,
+          note: `${s.type.toUpperCase()} সেল অনুমোদিত`,
+          refId: id,
+        });
+      }
+    } else {
+      await tx
+        .update(submissions)
+        .set({ status: "rejected", adminNote: note, reviewedAt: new Date() })
+        .where(eq(submissions.id, id));
+    }
+  });
+  done();
+}
+
+/* ---- withdrawals ---- */
+export async function reviewWithdrawal(fd: FormData) {
+  await requireAdmin();
+  const id = num(fd, "id");
+  const decision = str(fd, "decision");
+  const note = str(fd, "note");
+  await db.transaction(async (tx) => {
+    const [w] = await tx.select().from(withdrawals).where(eq(withdrawals.id, id)).for("update");
+    if (!w || w.status !== "pending") return;
+    const txWhere = and(eq(transactions.type, "withdraw"), eq(transactions.refId, id));
+    if (decision === "approve") {
+      await tx.update(withdrawals).set({ status: "approved", note }).where(eq(withdrawals.id, id));
+      await tx.update(transactions).set({ status: "success" }).where(txWhere);
+    } else {
+      await tx.update(withdrawals).set({ status: "rejected", note }).where(eq(withdrawals.id, id));
+      await tx.update(transactions).set({ status: "rejected" }).where(txWhere);
+      await tx.update(users).set({ balance: sql`${users.balance} + ${w.amount}` }).where(eq(users.id, w.userId));
+    }
+  });
+  done();
+}
+
+/* ---- deposits ---- */
+export async function reviewDeposit(fd: FormData) {
+  await requireAdmin();
+  const id = num(fd, "id");
+  const decision = str(fd, "decision");
+  await db.transaction(async (tx) => {
+    const [d] = await tx.select().from(deposits).where(eq(deposits.id, id)).for("update");
+    if (!d || d.status !== "pending") return;
+    const txWhere = and(eq(transactions.type, "deposit"), eq(transactions.refId, id));
+    if (decision === "approve") {
+      await tx.update(deposits).set({ status: "approved" }).where(eq(deposits.id, id));
+      await tx.update(transactions).set({ status: "success" }).where(txWhere);
+      await tx.update(users).set({ balance: sql`${users.balance} + ${d.amount}` }).where(eq(users.id, d.userId));
+    } else {
+      await tx.update(deposits).set({ status: "rejected" }).where(eq(deposits.id, id));
+      await tx.update(transactions).set({ status: "rejected" }).where(txWhere);
+    }
+  });
+  done();
+}
+
+/* ---- plans ---- */
+export async function savePlan(fd: FormData) {
+  await requireAdmin();
+  const id = num(fd, "id");
+  const values = {
+    name: str(fd, "name") || "VIP",
+    price: num(fd, "price"),
+    durationDays: Math.max(1, num(fd, "durationDays", 30)),
+    dailyLimit: Math.max(0, num(fd, "dailyLimit", 10)),
+    taskRate: num(fd, "taskRate"),
+    perks: str(fd, "perks"),
+    sort: num(fd, "sort"),
+    active: fd.get("active") === "on",
+  };
+  if (id) await db.update(plans).set(values).where(eq(plans.id, id));
+  else await db.insert(plans).values(values);
+  done();
+}
+export async function deletePlan(fd: FormData) {
+  await requireAdmin();
+  await db.delete(plans).where(eq(plans.id, num(fd, "id")));
+  done();
+}
+
+/* ---- coins ---- */
+export async function saveCoin(fd: FormData) {
+  await requireAdmin();
+  const id = num(fd, "id");
+  const values = {
+    name: str(fd, "name") || "COIN",
+    address: str(fd, "address"),
+    rate: num(fd, "rate"),
+    active: fd.get("active") === "on",
+  };
+  if (id) await db.update(coins).set(values).where(eq(coins.id, id));
+  else await db.insert(coins).values(values);
+  done();
+}
+export async function deleteCoin(fd: FormData) {
+  await requireAdmin();
+  await db.delete(coins).where(eq(coins.id, num(fd, "id")));
+  done();
+}
+
+/* ---- jobs ---- */
+export async function saveJob(fd: FormData) {
+  await requireAdmin();
+  const id = num(fd, "id");
+  const values = {
+    title: str(fd, "title") || "Task",
+    description: str(fd, "description"),
+    url: str(fd, "url"),
+    kind: str(fd, "kind") === "premium" ? "premium" : "visiting",
+    seconds: Math.max(5, num(fd, "seconds", 15)),
+    active: fd.get("active") === "on",
+  };
+  if (id) await db.update(jobs).set(values).where(eq(jobs.id, id));
+  else await db.insert(jobs).values(values);
+  done();
+}
+export async function deleteJob(fd: FormData) {
+  await requireAdmin();
+  await db.delete(jobs).where(eq(jobs.id, num(fd, "id")));
+  done();
+}
+
+/* ---- settings ---- */
+export async function saveSettings(fd: FormData) {
+  await requireAdmin();
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (!fd.has(key)) continue;
+    const value = str(fd, key);
+    await db
+      .insert(settings)
+      .values({ key, value })
+      .onConflictDoUpdate({ target: settings.key, set: { value } });
+  }
+  // checkbox
+  const popup = fd.get("popup_enabled") === "on" ? "1" : "0";
+  await db
+    .insert(settings)
+    .values({ key: "popup_enabled", value: popup })
+    .onConflictDoUpdate({ target: settings.key, set: { value: popup } });
+  done();
+}
+
+/* ---- users ---- */
+export async function adjustBalance(fd: FormData) {
+  await requireAdmin();
+  const userId = num(fd, "userId");
+  const amount = num(fd, "amount");
+  const note = str(fd, "note") || (amount >= 0 ? "অ্যাডমিন বোনাস" : "অ্যাডমিন অ্যাডজাস্টমেন্ট");
+  if (!amount) return;
+  await db.transaction(async (tx) => {
+    await tx.update(users).set({ balance: sql`${users.balance} + ${amount}` }).where(eq(users.id, userId));
+    await tx.insert(transactions).values({
+      userId,
+      type: "bonus",
+      amount,
+      note,
+    });
+  });
+  done();
+}
+
+export async function setUserStatus(fd: FormData) {
+  const admin = await requireAdmin();
+  const id = num(fd, "id");
+  if (id === admin.id) return;
+  const status = str(fd, "status") === "blocked" ? "blocked" : "active";
+  await db.update(users).set({ status }).where(eq(users.id, id));
+  done();
+}
+
+export async function grantPlan(fd: FormData) {
+  await requireAdmin();
+  const userId = num(fd, "userId");
+  const planId = num(fd, "planId");
+  if (!planId) {
+    await db.update(users).set({ planId: null, planExpiresAt: null }).where(eq(users.id, userId));
+  } else {
+    const [plan] = await db.select().from(plans).where(eq(plans.id, planId)).limit(1);
+    if (!plan) return;
+    await db
+      .update(users)
+      .set({ planId, planExpiresAt: new Date(Date.now() + plan.durationDays * 86400000) })
+      .where(eq(users.id, userId));
+  }
+  done();
+}
+
+export async function resetUserPassword(fd: FormData) {
+  await requireAdmin();
+  const pw = str(fd, "password");
+  if (pw.length < 6) return;
+  await db.update(users).set({ passwordHash: hashPassword(pw) }).where(eq(users.id, num(fd, "userId")));
+  done();
+}
+
+/* ---- notifications ---- */
+export async function sendNotification(fd: FormData) {
+  await requireAdmin();
+  const title = str(fd, "title");
+  if (!title) return;
+  const uid = num(fd, "userId");
+  await db.insert(notifications).values({ title, body: str(fd, "body"), userId: uid || null });
+  done();
+}
+export async function deleteNotification(fd: FormData) {
+  await requireAdmin();
+  await db.delete(notifications).where(eq(notifications.id, num(fd, "id")));
+  done();
+}

@@ -1,0 +1,70 @@
+import type { Settings } from "@/lib/settings";
+
+function base(s: Settings) {
+  return s.bkash_sandbox === "1"
+    ? "https://tokenized.sandbox.bka.sh/v1.2.0-beta"
+    : "https://tokenized.pay.bka.sh/v1.2.0-beta";
+}
+
+export function bkashReady(s: Settings) {
+  return s.bkash_api_enabled === "1" && !!(s.bkash_app_key && s.bkash_app_secret && s.bkash_username && s.bkash_password);
+}
+
+async function token(s: Settings): Promise<string> {
+  const res = await fetch(`${base(s)}/tokenized/checkout/token/grant`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      username: s.bkash_username,
+      password: s.bkash_password,
+    },
+    body: JSON.stringify({ app_key: s.bkash_app_key, app_secret: s.bkash_app_secret }),
+    cache: "no-store",
+  });
+  const j = await res.json();
+  if (!j.id_token) throw new Error(`bKash token error: ${j.statusMessage || j.message || "unknown"}`);
+  return j.id_token as string;
+}
+
+async function call(s: Settings, path: string, body: unknown) {
+  const idToken = await token(s);
+  const res = await fetch(`${base(s)}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: idToken,
+      "X-APP-Key": s.bkash_app_key,
+    },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  return (await res.json()) as Record<string, string>;
+}
+
+export async function bkashCreate(s: Settings, p: { amount: number; invoice: string; callbackURL: string; payer: string }) {
+  const j = await call(s, "/tokenized/checkout/create", {
+    mode: "0011",
+    payerReference: p.payer,
+    callbackURL: p.callbackURL,
+    amount: p.amount.toFixed(2),
+    currency: "BDT",
+    intent: "sale",
+    merchantInvoiceNumber: p.invoice,
+  });
+  if (j.statusCode !== "0000" || !j.bkashURL) {
+    throw new Error(`bKash: ${j.statusMessage || j.errorMessage || "পেমেন্ট শুরু করা যায়নি"}`);
+  }
+  return { paymentID: j.paymentID, bkashURL: j.bkashURL };
+}
+
+/** Execute the payment; if already executed, fall back to status query. */
+export async function bkashConfirm(s: Settings, paymentID: string) {
+  let j = await call(s, "/tokenized/checkout/execute", { paymentID });
+  if (!(j.statusCode === "0000" && j.transactionStatus === "Completed")) {
+    j = await call(s, "/tokenized/checkout/payment/status", { paymentID });
+  }
+  const ok = j.transactionStatus === "Completed" && !!j.trxID;
+  return { ok, trxID: j.trxID, amount: Number(j.amount), invoice: j.merchantInvoiceNumber, raw: j };
+}

@@ -1,0 +1,60 @@
+import { randomBytes } from "node:crypto";
+import { cache } from "react";
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { and, eq, gt } from "drizzle-orm";
+import { db } from "@/db";
+import { sessions, users } from "@/db/schema";
+import { ensureSeed } from "@/lib/settings";
+
+const COOKIE = "sid";
+const MAX_AGE = 60 * 60 * 24 * 30;
+
+export type User = typeof users.$inferSelect;
+
+export async function createSession(userId: number) {
+  const token = randomBytes(32).toString("hex");
+  await db.insert(sessions).values({
+    token,
+    userId,
+    expiresAt: new Date(Date.now() + MAX_AGE * 1000),
+  });
+  const jar = await cookies();
+  jar.set(COOKIE, token, { httpOnly: true, sameSite: "lax", path: "/", maxAge: MAX_AGE });
+}
+
+export async function destroySession() {
+  const jar = await cookies();
+  const token = jar.get(COOKIE)?.value;
+  if (token) await db.delete(sessions).where(eq(sessions.token, token));
+  jar.delete(COOKIE);
+}
+
+export const getCurrentUser = cache(async (): Promise<User | null> => {
+  await ensureSeed();
+  const jar = await cookies();
+  const token = jar.get(COOKIE)?.value;
+  if (!token) return null;
+  const rows = await db
+    .select({ user: users })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.userId))
+    .where(and(eq(sessions.token, token), gt(sessions.expiresAt, new Date())))
+    .limit(1);
+  const user = rows[0]?.user;
+  if (!user || user.status === "blocked") return null;
+  return user;
+});
+
+export async function requireUser(): Promise<User> {
+  const user = await getCurrentUser();
+  if (!user) redirect("/login");
+  return user;
+}
+
+export async function requireAdmin(): Promise<User> {
+  const user = await getCurrentUser();
+  if (!user) redirect("/login");
+  if (!user.isAdmin) redirect("/dashboard");
+  return user;
+}
